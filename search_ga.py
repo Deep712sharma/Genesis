@@ -1,6 +1,10 @@
 import argparse
+import multiprocessing as mp
+import queue
+import signal
 import time
 import random
+import traceback
 import numpy as np
 import torch
 from torchvision.transforms.functional import to_tensor
@@ -12,8 +16,8 @@ from diffusers import StableDiffusionPipeline
 from DeepCache import DeepCacheSDHelper
 
 def set_random_seed(seed):
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    torch.random.default_generator.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
     random.seed(seed)
     np.random.seed(seed)
 
@@ -100,6 +104,164 @@ def mutate(individual, num_steps, mutation_rate=0.1):
         child.add(0)
     return sorted(list(child))
 
+
+def _gpu_worker(gpu_id, prompts, seed, steps, command_queue, result_queue, shutdown_event):
+    try:
+        torch.cuda.set_device(gpu_id)
+        pipe = StableDiffusionPipeline.from_pretrained(
+            'runwayml/stable-diffusion-v1-5', torch_dtype=torch.float16
+        ).to(f"cuda:{gpu_id}")
+        pipe.set_progress_bar_config(disable=True)
+        helper = DeepCacheSDHelper(pipe=pipe)
+
+        baseline_images = []
+        for prompt in prompts:
+            if shutdown_event.is_set():
+                return
+            with torch.inference_mode():
+                image = generate_image(pipe, helper, prompt, seed, steps)
+            baseline_images.append(image.detach().cpu())
+        result_queue.put(("ready", None, gpu_id, baseline_images[0]))
+    except BaseException:
+        result_queue.put(("error", None, gpu_id, traceback.format_exc()))
+        return
+
+    while True:
+        task = command_queue.get()
+        if task is None:
+            return
+
+        task_id, operation, payload = task
+        try:
+            if operation == "evaluate":
+                interval_seq = payload
+                ssim_sum = 0.0
+                psnr_sum = 0.0
+                for prompt, baseline in zip(prompts, baseline_images):
+                    if shutdown_event.is_set():
+                        return
+                    with torch.inference_mode():
+                        image = generate_image(
+                            pipe, helper, prompt, seed, steps,
+                            interval_seq=interval_seq,
+                        )
+                    image = image.detach().cpu()
+                    mse = F.mse_loss(image, baseline).item()
+                    psnr_sum += 100.0 if mse == 0 else -10.0 * np.log10(mse)
+                    ssim_sum += ssim_fn(
+                        baseline.float().numpy(), image.float().numpy(),
+                        data_range=1.0, channel_axis=0,
+                    )
+                result_queue.put(("result", task_id, gpu_id,
+                                  (ssim_sum, psnr_sum, len(prompts))))
+            elif operation == "render":
+                with torch.inference_mode():
+                    image = generate_image(
+                        pipe, helper, prompts[0], seed, steps,
+                        interval_seq=payload,
+                    )
+                result_queue.put(("result", task_id, gpu_id, image.detach().cpu()))
+            else:
+                raise ValueError(f"Unknown worker operation: {operation}")
+        except BaseException:
+            result_queue.put(("error", task_id, gpu_id, traceback.format_exc()))
+            return
+
+
+class MultiGpuEvaluator:
+    def __init__(self, gpu_ids, prompts, seed, steps):
+        self.context = mp.get_context("spawn")
+        self.gpu_ids = gpu_ids
+        self.result_queue = self.context.Queue()
+        self.shutdown_event = self.context.Event()
+        self.command_queues = []
+        self.processes = []
+        self.next_task_id = 0
+        shards = [prompts[index::len(gpu_ids)] for index in range(len(gpu_ids))]
+
+        try:
+            for gpu_id, shard in zip(gpu_ids, shards):
+                command_queue = self.context.Queue()
+                process = self.context.Process(
+                    target=_gpu_worker,
+                    args=(gpu_id, shard, seed, steps, command_queue,
+                          self.result_queue, self.shutdown_event),
+                )
+                process.start()
+                self.command_queues.append(command_queue)
+                self.processes.append(process)
+
+            ready = self._collect("ready", None, len(self.processes))
+            self.baseline_image = ready[gpu_ids[0]]
+        except BaseException:
+            self.close()
+            raise
+
+    def _collect(self, expected_status, task_id, expected_count):
+        received = {}
+        while len(received) < expected_count:
+            try:
+                status, received_task_id, gpu_id, payload = self.result_queue.get(timeout=1)
+            except queue.Empty:
+                exited = [
+                    (gpu_id, process)
+                    for gpu_id, process in zip(self.gpu_ids, self.processes)
+                    if process.exitcode is not None
+                ]
+                if exited:
+                    details = []
+                    for gpu_id, process in exited:
+                        exitcode = process.exitcode
+                        if exitcode is not None and exitcode < 0:
+                            reason = signal.Signals(-exitcode).name
+                        else:
+                            reason = f"exit code {exitcode}"
+                        details.append(f"GPU {gpu_id} (PID {process.pid}): {reason}")
+                    raise RuntimeError(
+                        "GPU worker exited before returning a result: "
+                        + "; ".join(details)
+                    )
+                continue
+
+            if status == "error":
+                raise RuntimeError(f"GPU {gpu_id} worker failed:\n{payload}")
+            if status != expected_status or received_task_id != task_id:
+                raise RuntimeError("Received an unexpected response from a GPU worker")
+            received[gpu_id] = payload
+        return received
+
+    def evaluate(self, interval_seq):
+        task_id = self.next_task_id
+        self.next_task_id += 1
+        for command_queue in self.command_queues:
+            command_queue.put((task_id, "evaluate", interval_seq))
+        partials = self._collect("result", task_id, len(self.processes))
+        total_count = sum(partial[2] for partial in partials.values())
+        ssim = sum(partial[0] for partial in partials.values()) / total_count
+        psnr = sum(partial[1] for partial in partials.values()) / total_count
+        return ssim, psnr
+
+    def render_best(self, interval_seq):
+        task_id = self.next_task_id
+        self.next_task_id += 1
+        self.command_queues[0].put((task_id, "render", interval_seq))
+        return self._collect("result", task_id, 1)[self.gpu_ids[0]]
+
+    def close(self):
+        self.shutdown_event.set()
+        for command_queue, process in zip(self.command_queues, self.processes):
+            if process.is_alive():
+                command_queue.put(None)
+        for process in self.processes:
+            process.join(timeout=60)
+            if process.is_alive():
+                process.terminate()
+                process.join()
+        for command_queue in self.command_queues:
+            command_queue.close()
+            command_queue.join_thread()
+        self.result_queue.close()
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--prompt", type=str, default='a photo of an astronaut on a moon')
@@ -113,6 +275,10 @@ def main():
     parser.add_argument("--weight_ssim", type=float, default=100.0, help="Weight for SSIM reward")
     parser.add_argument("--weight_psnr", type=float, default=1.0, help="Weight for PSNR reward")
     parser.add_argument("--weight_eval", type=float, default=10.0, help="Weight for eval ratio penalty")
+    parser.add_argument(
+        "--gpus", type=str, default="0",
+        help="Comma-separated logical CUDA device IDs (after CUDA_VISIBLE_DEVICES), e.g. 0,1",
+    )
     parser.add_argument("--dataset", type=str, default=None, choices=[None, 'coco2017', 'parti'], help="Dataset to evaluate on")
     parser.add_argument("--num_prompts", type=int, default=4, help="Number of prompts to evaluate from dataset")
     parser.add_argument("--eval_coco", action="store_true", help="Automatically run full evaluation and clip score after GA")
@@ -121,13 +287,6 @@ def main():
     parser.add_argument("--fid_images", type=int, default=1000, help="Number of images for FID evaluation")
     args = parser.parse_args()
 
-    print("Loading SD pipeline...")
-    pipe = StableDiffusionPipeline.from_pretrained(
-        'runwayml/stable-diffusion-v1-5', torch_dtype=torch.float16
-    ).to("cuda:0")
-    pipe.set_progress_bar_config(disable=True)
-    helper = DeepCacheSDHelper(pipe=pipe)
-    
     if args.dataset == 'coco2017':
         print("Loading COCO dataset...")
         from datasets import load_dataset
@@ -141,133 +300,135 @@ def main():
         prompts = [sample['Prompt'] for sample in dataset][:args.num_prompts]
     else:
         prompts = [args.prompt]
-        
-    print(f"Generating {len(prompts)} baseline image(s)...")
-    baseline_images = []
-    for p in prompts:
-        baseline_images.append(generate_image(pipe, helper, p, args.seed, args.steps, interval_seq=None))
-    
-    # Initialize population for each island
-    islands = [[create_individual(args.steps) for _ in range(args.pop_size)] for _ in range(args.num_islands)]
-    
+
+    if not prompts:
+        raise ValueError("At least one prompt is required")
+    if args.steps < 2:
+        raise ValueError("--steps must be at least 2")
+    if args.pop_size < 1 or args.num_islands < 1:
+        raise ValueError("--pop_size and --num_islands must be positive")
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is required for Stable Diffusion search")
+    try:
+        gpu_ids = [int(value.strip()) for value in args.gpus.split(",") if value.strip()]
+    except ValueError as exc:
+        raise ValueError("--gpus must be comma-separated integer device IDs") from exc
+    if not gpu_ids or len(set(gpu_ids)) != len(gpu_ids):
+        raise ValueError("--gpus must contain at least one unique device ID")
+    visible_gpu_count = torch.cuda.device_count()
+    if any(gpu_id < 0 or gpu_id >= visible_gpu_count for gpu_id in gpu_ids):
+        raise ValueError(
+            f"GPU IDs must be between 0 and {visible_gpu_count - 1}; "
+            "IDs are relative to CUDA_VISIBLE_DEVICES"
+        )
+    gpu_ids = gpu_ids[:len(prompts)]
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    print(f"Starting {len(gpu_ids)} GPU worker(s) on logical device(s) {gpu_ids}...")
+    evaluator = MultiGpuEvaluator(gpu_ids, prompts, args.seed, args.steps)
     best_overall_individual = None
     best_overall_fitness = -float('inf')
     best_overall_ssim = None
     best_overall_psnr = None
     best_overall_evals = None
-    
-    for gen in range(args.generations):
-        print(f"\n--- Generation {gen + 1}/{args.generations} ---")
-        
-        all_island_fitnesses = []
-        
-        # Evolve each island independently
-        for island_idx in range(args.num_islands):
-            print(f"\nEvaluating Island {island_idx + 1}/{args.num_islands}...")
-            population = islands[island_idx]
-            
-            # Evaluate fitness
-            fitness_scores = []
-            for i, ind in enumerate(population):
-                ssims = []
-                psnrs = []
-                for p_idx, p in enumerate(prompts):
-                    img = generate_image(pipe, helper, p, args.seed, args.steps, interval_seq=ind)
-                    
-                    mse = F.mse_loss(img, baseline_images[p_idx]).item()
-                    # Calculate PSNR
-                    if mse == 0:
-                        psnr = 100.0
-                    else:
-                        psnr = -10.0 * np.log10(mse)
-                    psnrs.append(psnr)
-                    
-                    # Calculate SSIM
-                    # img shape: [C, H, W], tensor values in [0, 1]
-                    img_np = img.cpu().float().numpy()
-                    base_np = baseline_images[p_idx].cpu().float().numpy()
-                    
-                    ssim_score = ssim_fn(base_np, img_np, data_range=1.0, channel_axis=0)
-                    ssims.append(ssim_score)
-                    
-                avg_ssim = sum(ssims) / len(ssims)
-                avg_psnr = sum(psnrs) / len(psnrs)
-                eval_ratio = len(ind) / float(args.steps)
-                
-                fit = (avg_ssim * args.weight_ssim) + (avg_psnr * args.weight_psnr) - (eval_ratio * args.weight_eval)
-                
-                fitness_scores.append(fit)
-                print(f"Island {island_idx + 1} - Ind {i}: fitness={fit:.4f}, SSIM={avg_ssim:.4f}, PSNR={avg_psnr:.2f}, Evals={len(ind)}/{args.steps}")
-                
-                if fit > best_overall_fitness:
-                    best_overall_fitness = fit
-                    best_overall_individual = ind
-                    best_overall_ssim = avg_ssim
-                    best_overall_psnr = avg_psnr
-                    best_overall_evals = len(ind)
-            
-            all_island_fitnesses.append(fitness_scores)
-            
-            # Selection (Tournament)
-            new_population = []
-            # Elitism: keep best 2
-            sorted_indices = np.argsort(fitness_scores)[::-1]
-            new_population.append(population[sorted_indices[0]])
-            if args.pop_size > 1:
-                new_population.append(population[sorted_indices[1]])
-            
-            while len(new_population) < args.pop_size:
-                # Tournament selection
-                t1 = random.randint(0, args.pop_size - 1)
-                t2 = random.randint(0, args.pop_size - 1)
-                p1 = population[t1] if fitness_scores[t1] > fitness_scores[t2] else population[t2]
-                
-                t1 = random.randint(0, args.pop_size - 1)
-                t2 = random.randint(0, args.pop_size - 1)
-                p2 = population[t1] if fitness_scores[t1] > fitness_scores[t2] else population[t2]
-                
-                child = crossover(p1, p2, args.steps)
-                child = mutate(child, args.steps, mutation_rate=0.1)
-                new_population.append(child)
-                
-            islands[island_idx] = new_population
 
-        # Migration logic
-        if gen > 0 and (gen + 1) % args.migration_interval == 0 and args.num_islands > 1:
-            print("\n--- Migration Triggered ---")
-            migrants = []
-            # Extract the best individuals from each island to migrate
-            for island_idx in range(args.num_islands):
-                fitness_scores = all_island_fitnesses[island_idx]
+    try:
+        islands = [
+            [create_individual(args.steps) for _ in range(args.pop_size)]
+            for _ in range(args.num_islands)
+        ]
+
+        for gen in range(args.generations):
+            print(f"\n--- Generation {gen + 1}/{args.generations} ---")
+            evaluated_populations = [list(population) for population in islands]
+            all_island_fitnesses = []
+
+            for island_idx, population in enumerate(evaluated_populations):
+                print(f"\nEvaluating Island {island_idx + 1}/{args.num_islands}...")
+                fitness_scores = []
+                for individual_idx, individual in enumerate(population):
+                    avg_ssim, avg_psnr = evaluator.evaluate(individual)
+                    eval_ratio = len(individual) / float(args.steps)
+                    fitness = (
+                        avg_ssim * args.weight_ssim
+                        + avg_psnr * args.weight_psnr
+                        - eval_ratio * args.weight_eval
+                    )
+                    fitness_scores.append(fitness)
+                    print(
+                        f"Island {island_idx + 1} - Ind {individual_idx}: "
+                        f"fitness={fitness:.4f}, SSIM={avg_ssim:.4f}, "
+                        f"PSNR={avg_psnr:.2f}, Evals={len(individual)}/{args.steps}"
+                    )
+
+                    if fitness > best_overall_fitness:
+                        best_overall_fitness = fitness
+                        best_overall_individual = list(individual)
+                        best_overall_ssim = avg_ssim
+                        best_overall_psnr = avg_psnr
+                        best_overall_evals = len(individual)
+
+                all_island_fitnesses.append(fitness_scores)
+
+            next_islands = []
+            for population, fitness_scores in zip(evaluated_populations, all_island_fitnesses):
                 sorted_indices = np.argsort(fitness_scores)[::-1]
-                island_migrants = [islands[island_idx][idx] for idx in sorted_indices[:args.migration_size]]
-                migrants.append(island_migrants)
-            
-            # Ring topology: Island i sends to Island (i+1)%N
-            for island_idx in range(args.num_islands):
-                next_island = (island_idx + 1) % args.num_islands
-                next_fitness_scores = all_island_fitnesses[next_island]
-                
-                # Replace the worst individuals in the target island
-                worst_indices = np.argsort(next_fitness_scores)
-                for i in range(args.migration_size):
-                    replace_idx = worst_indices[i]
-                    islands[next_island][replace_idx] = migrants[island_idx][i]
-            
-            print(f"Migrated {args.migration_size} individual(s) between sub-populations (Ring Topology).")
+                new_population = [population[sorted_indices[0]]]
+                if args.pop_size > 1:
+                    new_population.append(population[sorted_indices[1]])
 
-    print("\n--- GA Search Complete ---")
-    print(f"Best Cache Schedule (Evaluation Steps): {best_overall_individual}")
-    print(f"Total Evaluations: {best_overall_evals}/{args.steps}")
-    print(f"SSIM against Baseline: {best_overall_ssim:.4f}")
-    print(f"PSNR against Baseline: {best_overall_psnr:.2f} dB")
-    print(f"Fitness Score: {best_overall_fitness:.4f}")
-    
-    # Save the best image (using the first prompt)
-    img = generate_image(pipe, helper, prompts[0], args.seed, args.steps, interval_seq=best_overall_individual)
-    from torchvision.utils import save_image
-    save_image(img, "best_ga_schedule.png")
-    save_image(baseline_images[0], "baseline.png")
+                while len(new_population) < args.pop_size:
+                    first = random.randrange(args.pop_size)
+                    second = random.randrange(args.pop_size)
+                    parent1 = population[
+                        first if fitness_scores[first] > fitness_scores[second] else second
+                    ]
+                    first = random.randrange(args.pop_size)
+                    second = random.randrange(args.pop_size)
+                    parent2 = population[
+                        first if fitness_scores[first] > fitness_scores[second] else second
+                    ]
+                    child = crossover(parent1, parent2, args.steps)
+                    new_population.append(mutate(child, args.steps, mutation_rate=0.1))
+                next_islands.append(new_population)
+
+            if (gen > 0 and args.migration_interval > 0
+                    and (gen + 1) % args.migration_interval == 0
+                    and args.num_islands > 1):
+                print("\n--- Migration Triggered ---")
+                migration_size = min(args.migration_size, args.pop_size)
+                migrants = []
+                for population, fitness_scores in zip(evaluated_populations, all_island_fitnesses):
+                    best_indices = np.argsort(fitness_scores)[::-1][:migration_size]
+                    migrants.append([population[index] for index in best_indices])
+
+                for island_idx in range(args.num_islands):
+                    target_idx = (island_idx + 1) % args.num_islands
+                    worst_indices = np.argsort(all_island_fitnesses[target_idx])[:migration_size]
+                    for migrant_idx, replace_idx in enumerate(worst_indices):
+                        next_islands[target_idx][replace_idx] = migrants[island_idx][migrant_idx]
+                print(
+                    f"Migrated {migration_size} individual(s) between "
+                    "sub-populations (Ring Topology)."
+                )
+
+            islands = next_islands
+
+        print("\n--- GA Search Complete ---")
+        print(f"Best Cache Schedule (Evaluation Steps): {best_overall_individual}")
+        print(f"Total Evaluations: {best_overall_evals}/{args.steps}")
+        print(f"SSIM against Baseline: {best_overall_ssim:.4f}")
+        print(f"PSNR against Baseline: {best_overall_psnr:.2f} dB")
+        print(f"Fitness Score: {best_overall_fitness:.4f}")
+
+        from torchvision.utils import save_image
+        image = evaluator.render_best(best_overall_individual)
+        save_image(image, "best_ga_schedule.png")
+        save_image(evaluator.baseline_image, "baseline.png")
+    finally:
+        evaluator.close()
     
     if args.eval_coco:
         print("\n--- Running Automatic COCO Evaluation ---")
